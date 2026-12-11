@@ -90,6 +90,12 @@ CREATE TABLE IF NOT EXISTS repo_watermarks (
     last_scanned_sha TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS repo_sources (
+    repo TEXT PRIMARY KEY,
+    git_url TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -371,6 +377,18 @@ class Database:
         if not row:
             return "", ""
         return row["last_scanned_sha"] or "", row["updated_at"] or ""
+
+    def get_repo_git_url(self, repo: str) -> str:
+        """Return the remote the scanner recorded for a repo, "" when unknown
+        (an older scanner, or a scan of a directory without a remote)."""
+        try:
+            row = self._conn.execute(
+                "SELECT git_url FROM repo_sources WHERE repo = ?",
+                (repo,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return ""
+        return (row["git_url"] or "") if row else ""
 
     def search(
         self,

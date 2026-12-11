@@ -77,6 +77,7 @@ All backends can be combined — DBs are merged at startup.
 | `TESTIGO_RECALL_AZURE_SAS` | Optional SAS token for Azure (read+list). Not needed if `az login` is active. |
 | `TESTIGO_RECALL_DB_PATH` | Local `.db` file path(s) or directories, comma-separated. A directory contributes every `*.db` in it. |
 | `TESTIGO_RECALL_MAX_RESULT_BYTES` | Byte budget for one tool answer's JSON (default `56320`, minimum `4096`). |
+| `TESTIGO_RECALL_FORGE_HOSTS` | Self-hosted git hosts to build source links for, as `host=flavor` pairs: `git.example.org=gitlab,code.example.org=github`. Flavors: `github`, `gitlab`, `bitbucket`, `azure`. |
 | `GITHUB_TOKEN` | GitHub token for private repos. Public repos work without auth. |
 
 ## Tools
@@ -142,6 +143,19 @@ The server uses SQLite with FTS5 full-text search for fast, relevance-ranked que
 ### What an answer looks like
 
 Tool answers are compact JSON followed by short plain-text footers. The JSON is cut to a byte budget from the least relevant end (a footer says so when that happens), so one broad query cannot overflow the agent's context. The footers tell the agent what to do next: cite the source files, which commit each repo's facts reflect (`as_of`), and — after an unscoped search whose hits sit mostly in one repo — to make one follow-up scoped to that repo.
+
+Each tool also declares a result-size ceiling just above that budget (`_meta["anthropic/maxResultSizeChars"]`), so Claude Code keeps a full answer inline instead of moving it to a file the agent has to re-read.
+
+### Source links
+
+When the scanner recorded where a repo lives, answers carry one link template per repo, pinned to the scanned commit:
+
+```
+🔗 Source links — when you cite a file, give the user its link: replace {path} with a path from 'source_files'.
+  my-app → https://github.com/acme/my-app/blob/<sha>/{path}
+```
+
+The agent fills in `{path}` from a fact's `source_files`, so the user gets a clickable link to the code the fact was extracted from. GitHub, GitLab, Bitbucket Cloud and Azure DevOps are recognized out of the box; add self-hosted hosts with `TESTIGO_RECALL_FORGE_HOSTS`. A repo on an unknown host gets no link, never a guessed one. Knowledge bases written by an older scanner simply have no link footer until they are rescanned.
 
 ### Server instructions
 

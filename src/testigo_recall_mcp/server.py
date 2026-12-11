@@ -41,6 +41,7 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 
 from testigo_recall_mcp import presentation as _p
+from testigo_recall_mcp import sourcelink as _sl
 from testigo_recall_mcp.storage.db import Database, _SCHEMA
 
 logger = logging.getLogger(__name__)
@@ -376,6 +377,14 @@ def _migrate_connection(conn: sqlite3.Connection) -> None:
         "updated_at TEXT NOT NULL)"
     )
 
+    # Ensure repo_sources table exists (where each repo lives, for source links)
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS repo_sources ("
+        "repo TEXT PRIMARY KEY, "
+        "git_url TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL)"
+    )
+
 
 def _is_usable_kb(path: Path) -> bool:
     """True when the file is a knowledge base the merge can read.
@@ -470,6 +479,15 @@ def _merge_into(target: sqlite3.Connection, source_path: Path) -> int:
         )
     except sqlite3.OperationalError:
         pass  # Source DB may predate watermarks
+
+    # Merge repo remotes (what source links are built from)
+    try:
+        target.execute(
+            "INSERT OR REPLACE INTO repo_sources (repo, git_url, updated_at) "
+            "SELECT repo, git_url, updated_at FROM src.repo_sources"
+        )
+    except sqlite3.OperationalError:
+        pass  # Source DB may predate source links
 
     # Commit before detach — SQLite requires no open transactions
     target.commit()
@@ -590,6 +608,21 @@ mcp = FastMCP(
     instructions=_p.build_instructions(_catalog_lines()),
 )
 
+# Claude Code moves a tool result above its token limit into a file the agent
+# then has to re-read, unless the tool declares a ceiling of its own. Answers
+# are already cut to MAX_RESULT_BYTES; the headroom covers the footers that
+# ride on top. Derived from the budget, so an override cannot outgrow it.
+_RESULT_META = {"anthropic/maxResultSizeChars": _p.MAX_RESULT_BYTES + 16 * 1024}
+
+
+def _tool():
+    """`mcp.tool()` carrying the result-size ceiling."""
+    try:
+        return mcp.tool(meta=_RESULT_META)
+    except TypeError:  # an mcp release that predates the `meta` argument
+        return mcp.tool()
+
+
 _VALID_CATEGORIES = frozenset({"behavior", "design", "assumption"})
 
 # Hard ceiling on a batched search, whatever limit x groups works out to.
@@ -600,12 +633,13 @@ def _fact_footers(db: Database, served: list[dict]) -> str:
     """Footers every fact-returning answer carries. Never on empty answers."""
     return (
         _p.CITE_SOURCES_FOOTER
+        + _sl.source_links_footer(db.get_repo_git_url, db.get_repo_provenance, served)
         + _p.as_of_footer(db.get_repo_provenance, served)
         + _p.SEQUENTIAL_CALL_GUARD
     )
 
 
-@mcp.tool()
+@_tool()
 def search_codebase(
     query: str,
     category: str | None = None,
@@ -679,7 +713,7 @@ def search_codebase(
     return payload + footers + _fact_footers(db, served)
 
 
-@mcp.tool()
+@_tool()
 def get_module_facts(module_id: str, repo_name: str | None = None) -> str:
     """Get all extracted facts for a specific module.
 
@@ -716,7 +750,7 @@ def get_module_facts(module_id: str, repo_name: str | None = None) -> str:
     return payload + footers + _fact_footers(db, facts[:kept])
 
 
-@mcp.tool()
+@_tool()
 def get_recent_changes(
     category: str | None = None,
     limit: int = 10,
@@ -752,7 +786,7 @@ def get_recent_changes(
     return payload + footers + _fact_footers(db, facts[:kept])
 
 
-@mcp.tool()
+@_tool()
 def get_component_impact(component_name: str, limit: int = 50) -> str:
     """Find all modules and PRs where a specific component (file/service) appears.
 
@@ -801,7 +835,7 @@ def get_component_impact(component_name: str, limit: int = 50) -> str:
     return payload + _p.SEQUENTIAL_CALL_GUARD
 
 
-@mcp.tool()
+@_tool()
 def list_modules(repo_name: str | None = None, limit: int = 300) -> str:
     """List scanned modules in the knowledge base.
 
@@ -865,7 +899,7 @@ def list_modules(repo_name: str | None = None, limit: int = 300) -> str:
     return _p.dumps(repos)
 
 
-@mcp.tool()
+@_tool()
 def get_repo_dependencies(
     repo_name: str | None = None,
     direction: str = "both",
