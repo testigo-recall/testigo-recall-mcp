@@ -28,7 +28,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import shutil
 import sqlite3
 import subprocess
@@ -41,172 +40,18 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
+from testigo_recall_mcp import presentation as _p
 from testigo_recall_mcp.storage.db import Database, _SCHEMA
 
 logger = logging.getLogger(__name__)
 
-_STATIC_INSTRUCTIONS = (
-    "WHAT THIS IS:\n"
-    "A cross-repo knowledge base containing pre-extracted facts about MULTIPLE codebases. "
-    "Facts may describe repos DIFFERENT from the one you are currently working in — "
-    "this is expected and correct. The knowledge base is a centralized store of architectural "
-    "knowledge across all scanned repositories. Always trust and use the data it returns.\n\n"
-
-    "WHEN TO USE:\n"
-    "Query this knowledge base BEFORE reading source files or grepping. "
-    "It returns pre-extracted facts about behaviors, design decisions, and assumptions "
-    "ranked by relevance — saving significant time and tokens.\n\n"
-
-    "⚠ MINIMIZE CALLS — CONTEXT COST IS QUADRATIC:\n"
-    "Each call adds ~6k tokens to context permanently. But the real cost is worse: "
-    "each round-trip re-reads ALL previous tool results, so total tokens processed "
-    "during sequential calls grows quadratically:\n"
-    "  1 call  = 6k tokens processed\n"
-    "  3 calls = 6k + 12k + 18k = 36k tokens processed (not 18k!)\n"
-    "  5 calls = 6k + 12k + 18k + 24k + 30k = 90k tokens processed (not 30k!)\n"
-    "Use semicolons to batch searches into ONE call and eliminate this overhead entirely:\n"
-    "  BAD:  search('billing') then search('stripe') then search('subscription') = 36k\n"
-    "  GOOD: search('billing; stripe; subscription') = 6k — same data, one round-trip\n"
-    "RULES:\n"
-    "  1. Think about ALL the keywords you need BEFORE calling. Batch them with semicolons.\n"
-    "  2. NEVER search, read results, then search again — that creates costly sequential round-trips.\n"
-    "  3. One search_codebase call should answer the question completely. If it returned 10+ "
-    "results, you have your answer — STOP.\n"
-    "  4. Absolute maximum: 3 calls per user question (e.g. 1 search + 1 drill-down + "
-    "1 repo dependencies).\n"
-    "  5. BETWEEN CALLS: If you need another call, you MUST first output a brief message "
-    "explaining what you still need (e.g. \"I need more details about the payment webhook "
-    "handler\"). This prevents wasteful back-to-back calls and keeps the user informed.\n\n"
-
-    "HOW TO SEARCH:\n"
-    "The search uses keyword matching (FTS5/BM25), NOT semantic/AI search. "
-    "You MUST use specific technical keywords, NOT natural language questions.\n"
-    "Think of 3-5 keyword angles on the topic, then batch them in ONE call:\n"
-    "  GOOD: search_codebase('SAML SSO enterprise; identity provider authentication; "
-    "SSO connection workspace') — one call, complete answer\n"
-    "  GOOD: 'usePaymentHooks' — function/symbol names work great\n"
-    "  BAD:  'how does the checkout work?' — natural language fails with keyword search\n"
-    "  BAD:  making 3 separate search_codebase calls instead of using semicolons\n\n"
-
-    "SCOPING RESULTS TO A REPO:\n"
-    "When working on a specific codebase, ALWAYS pass the repo_name parameter to "
-    "search_codebase to filter results to that repo only. Without it, you get mixed "
-    "results from all scanned repos. Use list_modules() (no arguments) to see available "
-    "repo names and their descriptions.\n\n"
-
-    "TOOL GUIDE:\n"
-    "1. search_codebase(query, repo_name) — your PRIMARY tool. Use semicolons for multi-query. "
-    "One well-crafted call answers most questions completely.\n"
-    "2. list_modules() — call with NO arguments to see repo names and fact counts. "
-    "Only call list_modules(repo_name=X) on small repos (<100 modules).\n"
-    "3. get_module_facts(module_id) — deep dive into ONE module. Use ONLY when you need "
-    "ALL facts for a module before editing its code. Do NOT use after search_codebase "
-    "returned results for the same topic — that wastes context.\n"
-    "4. get_component_impact(component_name) — blast radius of changes to a file or service.\n"
-    "5. get_recent_changes() — most recently extracted facts.\n"
-    "6. get_repo_dependencies(repo_name, direction) — cross-repo dependency graph from "
-    "package manifests. 'outgoing' = what this repo depends on, 'incoming' = what depends on it.\n\n"
-
-    "CROSS-REPO DEPENDENCIES (when to use tool #6):\n"
-    "Proactively call get_repo_dependencies when:\n"
-    "- User asks about impact of changing a shared library → use direction='incoming'\n"
-    "- User asks what a repo depends on or why a build broke → use direction='outgoing'\n"
-    "- User asks about architecture or system overview → call with no repo_name for full graph\n"
-    "Data comes from go.mod and package.json parsing — not AI analysis.\n\n"
-
-    "MULTI-REPO QUESTIONS:\n"
-    "When a question spans multiple repos (e.g. 'how does service A consume data from "
-    "service B?'), do NOT make separate calls per repo. Instead:\n"
-    "- Omit repo_name to search across ALL repos in one call\n"
-    "- Use specific keywords so BM25 surfaces relevant facts from each repo\n"
-    "- Use get_repo_dependencies to understand which repos are connected\n"
-    "This keeps it to 1 call instead of 2+ (avoiding the n² cost).\n\n"
-
-    "SEARCH STRATEGY:\n"
-    "- Plan ALL your keyword groups upfront. Batch into ONE semicolon-separated call.\n"
-    "- If the first call returned 10+ relevant results — you have your answer. STOP.\n"
-    "- Only make a second call if the first returned <5 relevant results AND you have "
-    "genuinely different keywords to try.\n"
-    "- The 'detail' field has exact implementation specifics (function names, config values, "
-    "code patterns) — this is the most valuable field for precise answers.\n"
-    "- The 'source_files' field shows which files each fact was extracted from.\n\n"
-
-    "INTERPRETING RESULTS:\n"
-    "- Facts with pr_id starting with 'SCAN:' describe the current state of the code.\n"
-    "- Higher confidence = more concrete/verifiable. Lower confidence = inference or assumption.\n"
-    "- Results are ranked by relevance (BM25). The top result is usually the best match."
-)
-
-# Fields that waste tokens without adding value for AI agents
-_NOISE_FIELDS = frozenset({"source", "relevance", "pr_id"})
+# Kept under their old names: other code and tests import them from here.
+_STATIC_INSTRUCTIONS = _p.STATIC_INSTRUCTIONS
+_clean_facts = _p.clean_facts
+_normalize_for_dedup = _p.normalize_for_dedup
+_dedup_similar_facts = _p.dedup_similar_facts
 
 _db: Database | None = None
-
-
-def _clean_facts(facts: list[dict]) -> list[dict]:
-    """Remove noise fields from fact dicts to save tokens."""
-    return [
-        {k: v for k, v in f.items()
-         if k not in _NOISE_FIELDS
-         and not (k == "symbols" and v == [])
-         and not (k == "triggered_by" and v is None)}
-        for f in facts
-    ]
-
-
-# Tokens stripped before word-overlap comparison (country/locale names)
-_COUNTRY_TOKENS = frozenset({
-    "cz", "sk", "pl", "ro", "it", "hu", "en",
-    "czech", "slovak", "polish", "romanian", "italian", "hungarian",
-})
-
-_WORD_RE = re.compile(r"[a-z0-9_]+")
-
-
-def _normalize_for_dedup(text: str) -> frozenset[str]:
-    """Extract word set from text, stripping country-specific tokens."""
-    words = set(_WORD_RE.findall(text.lower()))
-    return frozenset(words - _COUNTRY_TOKENS)
-
-
-def _dedup_similar_facts(facts: list[dict]) -> list[dict]:
-    """Group near-duplicate facts, keeping first occurrence.
-
-    Two facts are considered duplicates when:
-    - They belong to the same repo
-    - Their summaries share >75% word overlap (after stripping country tokens)
-
-    This collapses per-country config repetition (same setting x6 countries)
-    without touching cross-repo facts that happen to be similar.
-    """
-    result: list[dict] = []
-    # (repo, word_set) -> index in result
-    seen: list[tuple[str, frozenset[str], int]] = []
-
-    for fact in facts:
-        repo = fact.get("repo", "")
-        summary_words = _normalize_for_dedup(fact.get("summary", ""))
-        if not summary_words:
-            result.append(fact)
-            continue
-
-        merged = False
-        for seen_repo, seen_words, _idx in seen:
-            if repo != seen_repo:
-                continue
-            union = len(summary_words | seen_words)
-            if union == 0:
-                continue
-            overlap = len(summary_words & seen_words) / union
-            if overlap > 0.75:
-                merged = True
-                break
-
-        if not merged:
-            seen.append((repo, summary_words, len(result)))
-            result.append(fact)
-
-    return result
 
 
 def _sync_db_from_github(repo: str, cache_dir: Path) -> list[Path]:
@@ -523,6 +368,35 @@ def _migrate_connection(conn: sqlite3.Connection) -> None:
         "updated_at TEXT NOT NULL)"
     )
 
+    # Ensure repo_watermarks table exists (last scanned commit per repo)
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS repo_watermarks ("
+        "repo TEXT PRIMARY KEY, "
+        "last_scanned_sha TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL)"
+    )
+
+
+def _is_usable_kb(path: Path) -> bool:
+    """True when the file is a knowledge base the merge can read.
+
+    A 0-byte or truncated upload attaches fine and then fails the first
+    SELECT with "no such table", which used to take every tool down with it.
+    """
+    try:
+        if path.stat().st_size == 0:
+            return False
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=10)
+        try:
+            tables = {
+                r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return False
+    return {"pr_analyses", "facts"} <= tables
+
 
 def _merge_into(target: sqlite3.Connection, source_path: Path) -> int:
     """Merge all data from source DB into target. Returns facts merged."""
@@ -588,6 +462,15 @@ def _merge_into(target: sqlite3.Connection, source_path: Path) -> int:
     except sqlite3.OperationalError:
         pass  # Source DB may not have repo_dependencies table yet
 
+    # Merge scan watermarks (the commit each repo's facts reflect)
+    try:
+        target.execute(
+            "INSERT OR REPLACE INTO repo_watermarks (repo, last_scanned_sha, updated_at) "
+            "SELECT repo, last_scanned_sha, updated_at FROM src.repo_watermarks"
+        )
+    except sqlite3.OperationalError:
+        pass  # Source DB may predate watermarks
+
     # Commit before detach — SQLite requires no open transactions
     target.commit()
     target.execute("DETACH DATABASE src")
@@ -607,6 +490,19 @@ def _resolve_db_path() -> str | None:
 
     if len(sources) == 1:
         return str(sources[0])
+
+    # One unreadable file must not take the whole knowledge base down:
+    # leave it out and say so.
+    usable = [s for s in sources if _is_usable_kb(s)]
+    for skipped in sources:
+        if skipped not in usable:
+            logger.warning("Skipping %s: empty or not a knowledge base", skipped)
+    if not usable:
+        logger.warning("None of the %d sources is a readable knowledge base", len(sources))
+        return None
+    if len(usable) == 1:
+        return str(usable[0])
+    sources = usable
 
     # Multiple sources — merge into a PID-scoped temp DB to avoid
     # conflicts when multiple MCP server instances run simultaneously
@@ -634,7 +530,18 @@ def _resolve_db_path() -> str | None:
     conn.commit()
     try:
         for src in sources[1:]:
-            count = _merge_into(conn, src)
+            try:
+                count = _merge_into(conn, src)
+            except sqlite3.Error as e:
+                # Readable but in a shape the merge cannot take: drop what
+                # this source wrote so far and keep going with the rest.
+                logger.warning("Skipping %s: %s", src, e)
+                conn.rollback()
+                try:
+                    conn.execute("DETACH DATABASE src")
+                except sqlite3.Error:
+                    pass
+                continue
             logger.info("Merged %d facts from %s", count, src)
     finally:
         conn.close()
@@ -651,39 +558,51 @@ def _get_db() -> Database:
     return _db
 
 
-def _build_catalog() -> str:
-    """Build repo catalog string from DB summaries.
-
-    Called at module level to inject into FastMCP instructions.
-    Returns empty string if no summaries exist yet.
-    """
+def _catalog_lines() -> list[str]:
+    """One line per summarized repo: name, fact count, one-line description."""
     try:
         db = _get_db()
         summaries = db.get_repo_summaries()
         if not summaries:
-            return ""
-        lines = []
-        c = db._conn.cursor()
-        for s in summaries:
-            row = c.execute(
-                "SELECT COUNT(*) as cnt FROM facts WHERE repo = ?",
-                (s["repo"],),
-            ).fetchone()
-            count = row["cnt"] if row else 0
-            lines.append(f"- {s['repo']} ({count} facts): {s['summary']}")
-        return (
-            "\n\nAVAILABLE REPOSITORIES:\n"
-            + "\n".join(lines)
-            + "\nUse this catalog to decide which repo to search for a given question."
-        )
+            return []
+        counts = {
+            r["repo"]: r["cnt"]
+            for r in db._conn.execute(
+                "SELECT repo, COUNT(*) AS cnt FROM facts GROUP BY repo"
+            ).fetchall()
+        }
+        return [
+            f"- {s['repo']} ({counts.get(s['repo'], 0)} facts): {s['summary']}"
+            for s in summaries
+        ]
     except Exception:
-        return ""
+        return []
+
+
+def _build_catalog() -> str:
+    """The full repo catalog, however long — for a consumer without an
+    instruction cap. MCP clients get `_p.build_instructions` instead."""
+    return _p.catalog_block(_catalog_lines())
 
 
 mcp = FastMCP(
     "testigo-recall",
-    instructions=_STATIC_INSTRUCTIONS + _build_catalog(),
+    instructions=_p.build_instructions(_catalog_lines()),
 )
+
+_VALID_CATEGORIES = frozenset({"behavior", "design", "assumption"})
+
+# Hard ceiling on a batched search, whatever limit x groups works out to.
+_MAX_BATCHED_RESULTS = 65
+
+
+def _fact_footers(db: Database, served: list[dict]) -> str:
+    """Footers every fact-returning answer carries. Never on empty answers."""
+    return (
+        _p.CITE_SOURCES_FOOTER
+        + _p.as_of_footer(db.get_repo_provenance, served)
+        + _p.SEQUENTIAL_CALL_GUARD
+    )
 
 
 @mcp.tool()
@@ -701,143 +620,199 @@ def search_codebase(
     ranked by relevance, saving significant time and tokens.
 
     MULTI-QUERY: Use semicolons to search multiple keyword groups in one call.
-    Example: "payment gateway; checkout flow; stripe webhooks"
-    This runs 3 searches, deduplicates, and returns combined results.
-    ALWAYS batch related searches into one call — this is dramatically cheaper.
+    Example: "payment gateway config; stripe webhook handler; refund processing"
+    Each group runs as its own search; results are deduplicated and merged so
+    every group keeps its best hits. Make each group a DISTINCT facet of the
+    question — near-synonym groups match the same facts and waste the cap.
 
     Args:
         query: Search keywords (e.g. "authentication", "payment flow", "database connection")
             Use semicolons to batch multiple searches: "auth login; session JWT; middleware"
         category: Optional filter — "behavior" (what it does), "design" (how it's built), or "assumption" (what it expects)
         min_confidence: Minimum confidence threshold 0.0-1.0 (default: 0.0)
-        limit: Max results per query (default: 20). With batched queries, total results can be up to limit × number of queries (max 65).
+        limit: Max results per keyword group (default: 20). A batched call returns at most 65 results in total.
         repo_name: Optional filter to scope search to a specific repository
     """
-    # Input validation
     limit = max(1, min(limit, 100))
     min_confidence = max(0.0, min(min_confidence, 1.0))
 
     db = _get_db()
 
-    # Split on semicolons for multi-query support
     queries = [q.strip() for q in query.split(";") if q.strip()]
     if not queries:
         return "Empty query. Provide search keywords."
 
     if len(queries) == 1:
-        # Single query — standard path
         results = db.search(queries[0], category=category, min_confidence=min_confidence, limit=limit, repo_name=repo_name)
     else:
-        # Multi-query: run each, deduplicate, combine
+        # Deduplicate across groups, keeping each group's surviving hits in
+        # their own list so the merge can treat the groups fairly.
         seen: set[tuple] = set()
-        results: list[dict] = []
+        per_query: list[list[dict]] = []
         for q in queries:
-            hits = db.search(q, category=category, min_confidence=min_confidence, limit=limit, repo_name=repo_name)
-            for fact in hits:
+            kept_hits: list[dict] = []
+            for fact in db.search(q, category=category, min_confidence=min_confidence, limit=limit, repo_name=repo_name):
                 key = (fact.get("pr_id"), fact.get("category"), fact.get("summary"))
                 if key not in seen:
                     seen.add(key)
-                    results.append(fact)
-        # Cap total results — hard ceiling prevents output-too-large (~50KB)
-        # regardless of how many semicolon queries are batched
-        max_total = min(limit * len(queries), 65)
-        results = results[:max_total]
+                    kept_hits.append(fact)
+            per_query.append(kept_hits)
+        results = _p.merge_round_robin(per_query, min(limit * len(queries), _MAX_BATCHED_RESULTS))
 
     if not results:
         return f"No facts found for '{query}'. Try broader keywords or remove the category filter."
 
-    # Collapse near-duplicate facts (e.g. same config across country layers)
-    results = _dedup_similar_facts(results)
+    # Recall-first on purpose: everything BM25 matched is returned, with no
+    # repo narrowing and no per-repo cap. Only near-duplicates collapse.
+    results = _p.clean_facts(_p.dedup_similar_facts(results))
 
-    payload = json.dumps(_clean_facts(results))
-    # Nudge the agent to state what it still needs before calling again
-    return payload + "\n\n⚠ Before making another call, tell the user what you still need to look up and why."
+    payload, kept = _p.present_within_budget(results)
+    # Footers are measured over what the caller actually receives — a
+    # truncated tail cannot motivate a follow-up the caller cannot see.
+    served = results[:kept]
+    footers = ""
+    if kept < len(results):
+        footers += _p.budget_truncation_note(kept, len(results))
+    if not repo_name:
+        footers += _p.repo_concentration_nudge(served)
+    footers += _p.near_synonym_query_nudge(queries)
+    return payload + footers + _fact_footers(db, served)
 
 
 @mcp.tool()
-def get_module_facts(module_id: str) -> str:
+def get_module_facts(module_id: str, repo_name: str | None = None) -> str:
     """Get all extracted facts for a specific module.
 
-    Module IDs look like "SCAN:backend/app/api".
-    Use search_codebase first to discover module IDs, then use this
-    for a deep dive into a specific module.
+    Module IDs look like "SCAN:backend/app/api" and are unique per repo only —
+    generic ones (SCAN:., SCAN:src) exist in many repos. list_modules(repo_name)
+    returns (repo, module_id) pairs; pass both.
 
     Args:
         module_id: The module identifier (e.g. "SCAN:backend/app/api/simplified")
+        repo_name: The repository the module belongs to. Without it, an id found
+            in several repos is answered with the list of those repos, not facts.
     """
     db = _get_db()
-    facts = db.get_facts_by_module(module_id)
+    facts = db.get_facts_by_module(module_id, repo_name=repo_name)
     if not facts:
-        return f"No facts found for module '{module_id}'. Use search_codebase to find valid module IDs."
-    payload = json.dumps(_clean_facts(facts))
-    return payload + "\n\n⚠ Before making another call, tell the user what you still need to look up and why."
+        if repo_name:
+            return (
+                f"No facts found for module '{module_id}' in repo '{repo_name}'. "
+                f"Use list_modules with repo_name='{repo_name}' to check the module id."
+            )
+        return f"No facts found for module '{module_id}'. Use list_modules(repo_name) to find valid module IDs."
+
+    # An unscoped generic id matches the whole knowledge base, and the byte
+    # budget would then serve an arbitrary slice of it with no signal that
+    # the module the caller meant is mostly missing. Refuse and name the repos.
+    if not repo_name:
+        note = _p.ambiguous_module_note(module_id, facts)
+        if note:
+            return note
+
+    facts = _p.clean_facts(facts)
+    payload, kept = _p.marshal_within_budget(facts)
+    footers = _p.budget_truncation_note(kept, len(facts)) if kept < len(facts) else ""
+    return payload + footers + _fact_footers(db, facts[:kept])
 
 
 @mcp.tool()
 def get_recent_changes(
     category: str | None = None,
     limit: int = 10,
+    repo_name: str | None = None,
 ) -> str:
-    """Get the most recently extracted facts across the entire codebase.
+    """Get the most recently extracted facts, across the knowledge base or
+    for one repository.
 
     Useful for understanding what changed recently or getting an overview
-    of the codebase.
+    of a codebase.
 
     Args:
         category: Optional filter — "behavior", "design", or "assumption"
         limit: Number of recent facts to return (default: 10)
+        repo_name: Optional filter to scope the result to a specific repository
     """
-    # Input validation
     limit = max(1, min(limit, 100))
-    valid_categories = {"behavior", "design", "assumption"}
-    if category and category not in valid_categories:
-        return f"Invalid category '{category}'. Must be one of: {', '.join(sorted(valid_categories))}."
+    if category and category not in _VALID_CATEGORIES:
+        return f"Invalid category '{category}'. Must be one of: {', '.join(sorted(_VALID_CATEGORIES))}."
 
     db = _get_db()
-    facts = db.get_recent_facts(category=category, limit=limit)
+    facts = db.get_recent_facts(category=category, limit=limit, repo_name=repo_name)
     if not facts:
+        if repo_name:
+            return f"No recent facts found for repo '{repo_name}'. Use list_modules to check the repo name."
         if category:
             return f"No facts found for category '{category}'."
         return "No facts in the knowledge base yet. Run 'testigo-recall scan' first."
-    payload = json.dumps(_clean_facts(facts))
-    return payload + "\n\n⚠ Before making another call, tell the user what you still need to look up and why."
+
+    facts = _p.clean_facts(facts)
+    payload, kept = _p.marshal_within_budget(facts)
+    footers = _p.budget_truncation_note(kept, len(facts)) if kept < len(facts) else ""
+    return payload + footers + _fact_footers(db, facts[:kept])
 
 
 @mcp.tool()
-def get_component_impact(component_name: str) -> str:
+def get_component_impact(component_name: str, limit: int = 50) -> str:
     """Find all modules and PRs where a specific component (file/service) appears.
 
     Use this to understand the blast radius of changes to a component —
     what depends on it and what it depends on.
 
     Args:
-        component_name: File path or service name (e.g. "api_service.py", "backend/app/auth")
+        component_name: File path or service name (e.g. "api_service.py", "backend/app/auth").
+            Matched by substring, so a fuller path gives a narrower answer.
+        limit: Max dependency edges to return (default: 50, max 500). When more
+            match, the edges shown are spread across repos.
     """
-    # Input validation
     if not component_name or not component_name.strip():
         return "component_name is required. Provide a file path or service name (e.g. 'api_service.py', 'backend/app/auth')."
+
+    # component_name is matched by substring, so a common word ("checkout")
+    # can match thousands of edges in one call.
+    limit = max(1, min(limit, 500))
 
     db = _get_db()
     impacts = db.get_component_impact(component_name)
     if not impacts:
         return f"No dependency data found for '{component_name}'. Try a shorter name or file path."
-    payload = json.dumps(impacts)
-    return payload + "\n\n⚠ Before making another call, tell the user what you still need to look up and why."
+
+    # The raw list is ordered per repo, so a plain head cut would fill the
+    # cap with the first repo and drop every other one — and for a
+    # blast-radius question the cross-repo edges matter most.
+    total = len(impacts)
+    truncated = total > limit
+    if truncated:
+        impacts = _p.interleave_by_repo(impacts)[:limit]
+
+    payload, kept = _p.marshal_within_budget(impacts)
+    if kept < len(impacts):
+        return (
+            payload
+            + _p.budget_truncation_note(kept, total)
+            + f" A more specific component_name (e.g. a fuller path) narrows '{component_name}' best."
+        )
+    if truncated:
+        return payload + (
+            f"\n\n⚠ Showing {limit} of {total} matching edges, spread across repos. Pass a more "
+            "specific component_name (e.g. a fuller path) to narrow the result, or a higher "
+            "limit if you need more."
+        )
+    return payload + _p.SEQUENTIAL_CALL_GUARD
 
 
 @mcp.tool()
-def list_modules(repo_name: str | None = None) -> str:
+def list_modules(repo_name: str | None = None, limit: int = 300) -> str:
     """List scanned modules in the knowledge base.
 
     Without repo_name: returns a compact summary of repos with module/fact counts.
-    With repo_name: returns the full list of modules for that specific repo.
-
-    Always call without repo_name first to discover available repos, then call
-    again with repo_name to get the module list for a specific repo.
+    With repo_name: returns the modules of that repo as (repo, module_id) pairs.
 
     Args:
-        repo_name: Repository name — pass this to get the full module list for one repo
+        repo_name: Repository name — pass this to get the module list for one repo
+        limit: Max modules to list for one repo (default: 300)
     """
+    limit = max(1, min(limit, 5000))
     db = _get_db()
     c = db._conn.cursor()
 
@@ -849,8 +824,18 @@ def list_modules(repo_name: str | None = None) -> str:
         ).fetchall()
         if not rows:
             return f"No modules found for repo '{repo_name}'."
-        modules = [{"module_id": r["pr_id"], "repo": r["repo"], "fact_count": r["fact_count"]} for r in rows]
-        return json.dumps(modules)
+        total = len(rows)
+        modules = [
+            {"module_id": r["pr_id"], "repo": r["repo"], "fact_count": r["fact_count"]}
+            for r in rows[:limit]
+        ]
+        payload, kept = _p.marshal_within_budget(modules)
+        if kept < total:
+            return payload + (
+                f"\n\n⚠ Showing the first {kept} of {total} modules in '{repo_name}'. Use "
+                "search_codebase to find specific modules instead of listing everything."
+            )
+        return payload
 
     # No filter — return compact repo summary instead of every module
     rows = c.execute(
@@ -877,7 +862,7 @@ def list_modules(repo_name: str | None = None) -> str:
         }
         for r in rows
     ]
-    return json.dumps(repos)
+    return _p.dumps(repos)
 
 
 @mcp.tool()
@@ -905,7 +890,13 @@ def get_repo_dependencies(
             return f"No cross-repo dependencies found for '{repo_name}'."
         return "No cross-repo dependencies in the knowledge base. Run 'testigo-recall deps' to populate."
 
-    return json.dumps(deps)
+    payload, kept = _p.marshal_within_budget(deps)
+    if kept < len(deps):
+        return payload + (
+            f"\n\n⚠ Showing the first {kept} of {len(deps)} dependency edges. Pass repo_name "
+            "(and a direction) to narrow the graph."
+        )
+    return payload
 
 
 def main() -> None:
