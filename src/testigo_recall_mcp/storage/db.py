@@ -84,7 +84,53 @@ CREATE TABLE IF NOT EXISTS repo_dependencies (
     relation TEXT NOT NULL DEFAULT 'depends_on',
     UNIQUE(from_repo, to_repo, manifest, raw_import)
 );
+
+CREATE TABLE IF NOT EXISTS repo_watermarks (
+    repo TEXT PRIMARY KEY,
+    last_scanned_sha TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repo_sources (
+    repo TEXT PRIMARY KEY,
+    git_url TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
+
+
+# Common English function words dropped from FTS queries. The porter tokenizer
+# keeps them in the index, so a query word like "to" (from "add to cart")
+# OR-matches enormous numbers of facts and lets high-volume repos win on
+# incidental overlap instead of topical relevance. Deliberately short: only
+# words with no discriminating power in code-fact text — domain words
+# ("add", "stock") must never appear here.
+_FTS_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "does", "for", "from",
+    "how", "in", "is", "it", "of", "on", "or", "the", "to", "what", "when",
+    "where", "with",
+})
+
+
+def _filter_stopwords(words: list[str]) -> list[str]:
+    """Drop stopwords; a query made only of stopwords is kept as-is so it
+    still matches something instead of becoming an empty FTS expression."""
+    kept = [w for w in words if w.lower() not in _FTS_STOPWORDS]
+    return kept or words
+
+
+def _build_fts_query(words: list[str]) -> str:
+    """OR the words as quoted FTS5 strings. A literal `"` inside a quoted
+    string must be doubled, otherwise a word containing one produces an
+    invalid MATCH expression (and silently falls back to the LIKE scan)."""
+    return " OR ".join('"' + w.replace('"', '""') + '"' for w in words)
+
+
+def _escape_like(text: str) -> str:
+    """Neutralize LIKE wildcards for a query run with ESCAPE '\\'. The escape
+    character itself is escaped too — otherwise `a\\_b` reaches SQLite as a
+    literal backslash followed by a LIVE `_` wildcard."""
+    return "".join("\\" + ch if ch in "%_\\" else ch for ch in text)
 
 
 class Database:
@@ -255,8 +301,7 @@ class Database:
         # Strip common extensions so "scanner.py" matches "scanner"
         stem = component.rsplit(".", 1)[0] if "." in component else component
         # Escape SQL LIKE wildcards in the stem (% and _)
-        escaped = stem.replace("%", r"\%").replace("_", r"\_")
-        pattern = f"%{escaped}%"
+        pattern = f"%{_escape_like(stem)}%"
         c = self._conn.cursor()
         rows = c.execute(
             "SELECT DISTINCT pr_id, repo, from_component, to_component, relation "
@@ -271,43 +316,79 @@ class Database:
             and r["to_component"] not in self._STDLIB_DEPS
         ]
 
-    def get_recent_facts(self, category: str | None = None, limit: int = 20) -> list[dict]:
-        """Get recent facts, optionally filtered by category."""
-        c = self._conn.cursor()
+    def get_recent_facts(
+        self, category: str | None = None, limit: int = 20, repo_name: str | None = None,
+    ) -> list[dict]:
+        """Get recent facts, optionally filtered by category and/or repo."""
+        query = (
+            "SELECT f.pr_id, f.repo, f.category, f.summary, f.detail, "
+            "f.confidence, f.source, f.source_files, f.symbols, "
+            "p.timestamp, p.triggered_by "
+            "FROM facts f "
+            "JOIN pr_analyses p ON f.pr_id = p.pr_id AND f.repo = p.repo"
+        )
+        where: list[str] = []
+        params: list = []
         if category:
-            rows = c.execute(
-                "SELECT f.pr_id, f.repo, f.category, f.summary, f.detail, "
-                "f.confidence, f.source, f.source_files, f.symbols, "
-                "p.timestamp, p.triggered_by "
-                "FROM facts f "
-                "JOIN pr_analyses p ON f.pr_id = p.pr_id AND f.repo = p.repo "
-                "WHERE f.category = ? "
-                "ORDER BY p.timestamp DESC LIMIT ?",
-                (category, limit),
-            ).fetchall()
-        else:
-            rows = c.execute(
-                "SELECT f.pr_id, f.repo, f.category, f.summary, f.detail, "
-                "f.confidence, f.source, f.source_files, f.symbols, "
-                "p.timestamp, p.triggered_by "
-                "FROM facts f "
-                "JOIN pr_analyses p ON f.pr_id = p.pr_id AND f.repo = p.repo "
-                "ORDER BY p.timestamp DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+            where.append("f.category = ?")
+            params.append(category)
+        if repo_name:
+            where.append("f.repo = ?")
+            params.append(repo_name)
+        if where:
+            query += " WHERE " + " AND ".join(where)
+        query += " ORDER BY p.timestamp DESC LIMIT ?"
+        params.append(limit)
+        rows = self._conn.execute(query, params).fetchall()
         return [self._format_fact_row(r) for r in rows]
 
-    def get_facts_by_module(self, pr_id: str) -> list[dict]:
-        """Get all facts for a specific module/PR."""
-        c = self._conn.cursor()
-        rows = c.execute(
+    def get_facts_by_module(self, pr_id: str, repo_name: str | None = None) -> list[dict]:
+        """Get all facts for a specific module/PR.
+
+        Module ids are unique per repo only — generic ones (SCAN:., SCAN:src)
+        exist in most scanned repos — so pass repo_name whenever it is known.
+        """
+        query = (
             "SELECT f.pr_id, f.repo, f.category, f.summary, f.detail, "
             "f.confidence, f.source, f.source_files, f.symbols "
-            "FROM facts f WHERE f.pr_id = ? "
-            "ORDER BY f.category, f.confidence DESC",
-            (pr_id,),
-        ).fetchall()
+            "FROM facts f WHERE f.pr_id = ?"
+        )
+        params: list = [pr_id]
+        if repo_name:
+            query += " AND f.repo = ?"
+            params.append(repo_name)
+        query += " ORDER BY f.category, f.confidence DESC"
+        rows = self._conn.execute(query, params).fetchall()
         return [self._format_fact_row(r) for r in rows]
+
+    def get_repo_provenance(self, repo: str) -> tuple[str, str]:
+        """Return (last_scanned_sha, updated_at) for a repo, ("", "") if unstamped.
+
+        The scanner records a watermark per repo; older DBs predate the table,
+        which reads as "unstamped", never as an error.
+        """
+        try:
+            row = self._conn.execute(
+                "SELECT last_scanned_sha, updated_at FROM repo_watermarks WHERE repo = ?",
+                (repo,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return "", ""
+        if not row:
+            return "", ""
+        return row["last_scanned_sha"] or "", row["updated_at"] or ""
+
+    def get_repo_git_url(self, repo: str) -> str:
+        """Return the remote the scanner recorded for a repo, "" when unknown
+        (an older scanner, or a scan of a directory without a remote)."""
+        try:
+            row = self._conn.execute(
+                "SELECT git_url FROM repo_sources WHERE repo = ?",
+                (repo,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return ""
+        return (row["git_url"] or "") if row else ""
 
     def search(
         self,
@@ -318,10 +399,10 @@ class Database:
         repo_name: str | None = None,
     ) -> list[dict]:
         """Full-text search across all facts with BM25 ranking."""
-        words = term.split()
+        words = _filter_stopwords(term.split())
         if not words:
             return []
-        fts_query = " OR ".join(f'"{w}"' for w in words)
+        fts_query = _build_fts_query(words)
 
         try:
             return self._fts_search(fts_query, category, min_confidence, limit, repo_name)
@@ -368,14 +449,14 @@ class Database:
     ) -> list[dict]:
         """Fallback search using LIKE patterns."""
         c = self._conn.cursor()
-        pattern = f"%{term}%"
+        pattern = f"%{_escape_like(term)}%"
         query = (
             "SELECT f.pr_id, f.repo, f.category, f.summary, f.detail, "
             "f.confidence, f.source, f.source_files, f.symbols, "
             "pa.timestamp, pa.triggered_by "
             "FROM facts f "
             "JOIN pr_analyses pa ON pa.pr_id = f.pr_id AND pa.repo = f.repo "
-            "WHERE (f.summary LIKE ? OR f.detail LIKE ?)"
+            "WHERE (f.summary LIKE ? ESCAPE '\\' OR f.detail LIKE ? ESCAPE '\\')"
         )
         params: list = [pattern, pattern]
 

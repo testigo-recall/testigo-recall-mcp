@@ -434,7 +434,7 @@ class TestGetAzureBearerToken:
         assert token == "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.fake_token"
         # Verify correct az CLI command
         args = mock_run.call_args[0][0]
-        assert "az" in args
+        assert Path(args[0]).stem.lower() == "az"
         assert "get-access-token" in args
         assert "https://storage.azure.com" in args
 
